@@ -67,6 +67,7 @@ if sys.version_info < (3, 10):
     )
     raise SystemExit(1)
 
+import base64
 import copy
 import difflib
 import hashlib
@@ -136,7 +137,7 @@ MAX_RECENT_COURSES = 8
 
 # ========================= VERSION AND UPDATES =========================
 # Raise __version__ for every release (see RELEASING.md) and add a CHANGELOG.md entry.
-__version__ = "1.4.0"
+__version__ = "1.6.2"
 PROGRAM_FILE = Path(__file__).resolve()
 PROGRAM_FILE_NAME = "canvas_course_manager.py"   # Name of this file in the GitHub repository.
 # The public GitHub repository updates come from, as "owner/repository".
@@ -175,6 +176,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "activity": "Activity",
         "exam": "Exam",
         "slides": "Slides",
+        "midterm": "Midterm",          # Folder next to the Unit folders, e.g. "Midterm Exam".
+        "final": "Final",              # e.g. "Final Exam".
+        "semester": "Midterm/Final Exam",   # How the window names this kind (not a folder word).
     },
     "emojis": {
         "lesson_header": "",
@@ -185,6 +189,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "activity": "📝",
         "exam_header": "⭐",
         "exam": "⭐",
+        "semester_header": "🎓",
+        "semester": "🎓",
         "plan": "📄",
     },
     # Canvas allows indentation levels 0 (none) to 5.
@@ -203,7 +209,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Each choice is None (not chosen yet), {"leave": True} (stay where Canvas puts them), or
     # {"id": "123", "name": "Checkpoints"}. Saved with the course ID, because group IDs only
     # mean something inside one Canvas course.
-    "assignment_groups": {"course_id": "", "checkpoint": None, "activity": None, "exam": None},
+    "assignment_groups": {"course_id": "", "checkpoint": None, "activity": None, "exam": None, "semester": None},
     # Remembered between runs so the Run tab opens where you left off.
     "last_task": "lesson",
     "last_scope": "lesson",
@@ -220,6 +226,8 @@ WORD_FIELDS = [
     ("activity", "Unit activity", "Activity, Project, Lab, Daily"),
     ("exam", "Unit exam", "Exam, Test, Assessment"),
     ("slides", "Presentations", "Slides, Presentation, Deck"),
+    ("midterm", "Midterm exam folder", "Midterm, Mid-Term"),
+    ("final", "Final exam folder", "Final, Semester Exam"),
 ]
 EMOJI_FIELDS = [
     ("lesson_header", "Lesson heading"),
@@ -230,6 +238,8 @@ EMOJI_FIELDS = [
     ("activity", "Activity quiz"),
     ("exam_header", "Exam heading"),
     ("exam", "Exam quiz"),
+    ("semester_header", "Midterm/final heading"),
+    ("semester", "Midterm/final exam quiz"),
     ("plan", "Lesson plan file"),
 ]
 INDENT_FIELDS = [
@@ -629,6 +639,36 @@ def is_unit_name(name: str) -> bool:
 
 def is_lesson_name(name: str) -> bool:
     return norm(name).startswith(wkey("lesson"))
+
+
+def is_semester_name(name: str) -> bool:
+    """True for names holding the midterm or final word ('Midterm Exam', 'Mid-Term', 'Final Exam')."""
+    squeezed = norm(name).replace(" ", "")
+    return any(key and key in squeezed for key in (wkey("midterm").replace(" ", ""), wkey("final").replace(" ", "")))
+
+
+def list_semester_folders(course_folder: Path) -> list[str]:
+    """Midterm and final exam folders sitting next to the Unit folders."""
+    try:
+        return sorted((p.name for p in course_folder.iterdir() if p.is_dir() and not p.name.startswith(".")
+                       and not is_unit_name(p.name) and is_semester_name(p.name)),
+                      key=lambda n: (wkey("midterm").replace(" ", "") not in norm(n).replace(" ", ""), natural_key(n)))
+    except OSError:
+        return []
+
+
+def is_semester_folder(folder: Path) -> bool:
+    """A midterm/final folder directly inside the course folder (not inside a Unit folder)."""
+    try:
+        top = folder.resolve().parent == MAIN_DIR.resolve()
+    except OSError:
+        top = folder.parent == MAIN_DIR
+    return top and not is_unit_name(folder.name) and is_semester_name(folder.name)
+
+
+def semester_title(folder: Path) -> str:
+    """'midterm_exam' -> 'Midterm Exam': the module and heading name for a midterm/final folder."""
+    return capitalize_words(re.sub(r"\s+", " ", re.sub(r"[_]+", " ", folder.name)).strip())
 
 
 def natural_key(text: str) -> list[Any]:
@@ -1066,7 +1106,7 @@ def ensure_module_item_title(module_id: str, item: dict[str, Any], title: str) -
     if current == title or not item.get("id"):
         return
     if strip_leading_emoji(current) == strip_leading_emoji(title) and not FIX_EXISTING_EMOJIS:
-        log(f"Kept the emoji already in Canvas: '{current}' (tick \"Update emojis on items already in "
+        log(f"Kept the emoji already in Canvas: '{current}' (tick \"Update emojis already in "
             f"Canvas\" on the Names & look tab to change it to '{emoji_prefix_of(title) or 'no emoji'}')")
         return
     if DRY_RUN:
@@ -1127,6 +1167,8 @@ def sync_file_item(path: Path, module_id: str, title: str, indent: int,
 
 
 def upload_folder_for(path: Path) -> str:
+    if is_semester_folder(path.parent):
+        return f"{UPLOAD_FOLDER}/{path.parent.name}"
     unit_name = path.parent.parent.name
     lesson_name = path.parent.name
     return f"{UPLOAD_FOLDER}/{unit_name}/{lesson_name}"
@@ -1404,7 +1446,7 @@ def ensure_quiz(path: Path, lesson_folder: Path, html_path: Path | None = None) 
     # Activities and exams sit one level below their header; checkpoints keep
     # their established indentation.
     kind = assessment_kind(path, lesson_folder)
-    quiz_indent = ind("assessment") if kind in {"activity", "exam"} else ind("checkpoint")
+    quiz_indent = ind("assessment") if kind in {"activity", "exam", "semester"} else ind("checkpoint")
     existing_item = find_module_item(material_module_id, "Assignment", quiz_title)
     if existing_item:
         old_id = existing_item.get("content_id")
@@ -1462,6 +1504,8 @@ def get_material_module(folder: Path) -> tuple[str, str]:
     number is the stable match. A missing module is created (unpublished) when
     "Create missing modules" is ticked.
     """
+    if is_semester_folder(folder):
+        return get_semester_module(folder)
     unit_number = None
     for candidate in (folder, folder.parent):
         unit_number = leading_number(candidate.name, "unit")
@@ -1498,6 +1542,28 @@ def get_material_module(folder: Path) -> tuple[str, str]:
     return result
 
 
+def get_semester_module(folder: Path) -> tuple[str, str]:
+    """The module for a midterm/final folder, named after the folder; created (unpublished) if allowed."""
+    name = semester_title(folder)
+    cache_key = "semester:" + name
+    if cache_key in _PLAN_MODULE_CACHE:
+        return _PLAN_MODULE_CACHE[cache_key], name
+    modules = get_all_pages(f"/courses/{COURSE_ID}/modules?per_page=100")
+    matches = [m for m in modules if norm(str(m.get("name", ""))) == norm(name)]
+    if len(matches) > 1:
+        raise CanvasError(f"More than one Canvas module is named '{name}'; rename one so the program doesn't have to guess.")
+    if matches:
+        module_id = str(matches[0]["id"])
+    elif CREATE_MISSING_MODULES:
+        module_id = create_module(name)[0]
+    else:
+        raise CanvasError(f"No Canvas module named '{name}' was found. Create it in Canvas, or tick "
+                          "'Create missing modules' on the Course setup tab.")
+    _PLAN_MODULE_CACHE[cache_key] = module_id
+    _MODULE_NAMES[module_id] = name
+    return module_id, name
+
+
 def get_plan_module_id() -> str:
     """Find the lesson-plans module by name; create it (unpublished) if allowed."""
     if PLAN_MODULE_NAME in _PLAN_MODULE_CACHE:
@@ -1531,7 +1597,8 @@ def identify_files(folder: Path) -> dict[str, list[Path]]:
     """
     files = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith(("~$", "."))]
     folder_kind = norm(folder.name)
-    activity_or_exam_folder = wkey("activity") in folder_kind or wkey("exam") in folder_kind
+    activity_or_exam_folder = wkey("activity") in folder_kind or wkey("exam") in folder_kind \
+        or is_semester_folder(folder)
     quiz_words = (wkey("checkpoint"), wkey("activity"), wkey("exam"))
     qti_files = [
         p for p in files
@@ -1553,7 +1620,9 @@ def identify_files(folder: Path) -> dict[str, list[Path]]:
 
 
 def assessment_kind(path: Path, folder: Path) -> str:
-    """Classify a quiz package as checkpoint, activity, exam, or unknown."""
+    """Classify a quiz package as checkpoint, activity, exam, semester (midterm/final), or unknown."""
+    if is_semester_folder(folder):
+        return "semester"
     filename = norm(path.stem)
     folder_name = norm(folder.name)
     if wkey("checkpoint") in filename:
@@ -1617,7 +1686,9 @@ def ensure_plan(path: Path, lesson_folder: Path, html_path: Path | None = None) 
 
 
 def _answer_key_assessment_kind(path: Path, lesson_folder: Path) -> str:
-    """Decide whether an answer key belongs to a unit activity, unit exam, or lesson quiz."""
+    """Decide whether an answer key belongs to a unit activity, unit exam, midterm/final, or lesson quiz."""
+    if is_semester_folder(lesson_folder):
+        return "semester"
     file_name = norm(path.stem)
     folder_names = [norm(lesson_folder.name), norm(lesson_folder.parent.name)]
     if wkey("activity") in file_name:
@@ -1641,7 +1712,10 @@ def ensure_answer_key(path: Path, lesson_folder: Path, html_path: Path | None = 
     material_module_id, material_module_name = get_material_module(lesson_folder)
     number, _ = lesson_details(lesson_folder, html_path)
     key_kind = _answer_key_assessment_kind(path, lesson_folder)
-    if key_kind in {"activity", "exam"}:
+    if key_kind == "semester":
+        title = f"{semester_title(lesson_folder)} - Answer Key"
+        indent = ind("assessment_key")
+    elif key_kind in {"activity", "exam"}:
         title = assessment_key_title(_unit_label_for_folder(lesson_folder), key_kind)
         indent = ind("assessment_key")
     else:
@@ -1654,10 +1728,13 @@ def ensure_answer_key(path: Path, lesson_folder: Path, html_path: Path | None = 
 
 def ensure_assessment_subheader(folder: Path, assessment_type: str) -> str:
     """Make sure a unit activity/exam has its heading, e.g. '🪛Unit 3 Activity'."""
-    if assessment_type not in {"activity", "exam"}:
+    if assessment_type not in {"activity", "exam", "semester"}:
         return ""
     material_module_id, _ = get_material_module(folder)
-    title = assessment_header_title(_unit_label_for_folder(folder), assessment_type)
+    if assessment_type == "semester":
+        title = with_emoji("semester_header", semester_title(folder))
+    else:
+        title = assessment_header_title(_unit_label_for_folder(folder), assessment_type)
     existing = find_module_item(material_module_id, "SubHeader", title)
     if existing:
         ensure_module_item_title(material_module_id, existing, title)
@@ -1694,7 +1771,8 @@ def process_lesson(folder: Path) -> None:
     enabled_qti: list[Path] = []
     for qti_path in groups["qti"]:
         kind = assessment_kind(qti_path, folder)
-        if {"checkpoint": UPLOAD_CHECKPOINTS, "activity": UPLOAD_ACTIVITIES, "exam": UPLOAD_EXAMS}.get(kind, False):
+        if {"checkpoint": UPLOAD_CHECKPOINTS, "activity": UPLOAD_ACTIVITIES, "exam": UPLOAD_EXAMS,
+            "semester": UPLOAD_EXAMS}.get(kind, False):
             enabled_qti.append(qti_path)
         elif kind == "unknown":
             log(f"Skipping quiz package (can't tell if it is a {word('checkpoint').lower()}, "
@@ -1732,10 +1810,10 @@ def process_lesson(folder: Path) -> None:
         ensure_presentations(folder, groups["links"], groups["decks"], html_path)
     for path in groups["qti"]:
         kind = assessment_kind(path, folder)
-        if kind in {"activity", "exam"}:
+        if kind in {"activity", "exam", "semester"}:
             ensure_assessment_subheader(folder, kind)
         ensure_quiz(path, folder, html_path)
-    if any(assessment_kind(p, folder) in {"activity", "exam"} for p in groups["qti"]) and not groups["keys"] and UPLOAD_ANSWER_KEYS:
+    if any(assessment_kind(p, folder) in {"activity", "exam", "semester"} for p in groups["qti"]) and not groups["keys"] and UPLOAD_ANSWER_KEYS:
         log("WARNING: this activity/exam folder has no answer key PDF. Expected a PDF with 'Answer Key' in its name in the same folder.")
     for path in groups["keys"]:
         ensure_answer_key(path, folder, html_path)
@@ -2322,6 +2400,8 @@ def list_unit_folders(course_folder: Path, unit_name: str) -> list[str]:
 
 
 def choose_folders() -> list[Path]:
+    if SCOPE in ("lesson", "unit") and UNIT_NAME and is_semester_folder(MAIN_DIR / UNIT_NAME):
+        return [MAIN_DIR / UNIT_NAME]   # A midterm/final folder is picked in the Unit box.
     if SCOPE == "lesson":
         return [MAIN_DIR / UNIT_NAME / LESSON_NAME]
     units = [MAIN_DIR / UNIT_NAME] if SCOPE == "unit" else [MAIN_DIR / name for name in list_units(MAIN_DIR)]
@@ -2334,6 +2414,8 @@ def choose_folders() -> list[Path]:
         # Some courses keep the activity/exam ZIP directly inside the unit folder.
         if _has_assessment_zip(unit):
             found.append(unit)
+    if SCOPE == "course":
+        found.extend(MAIN_DIR / name for name in list_semester_folders(MAIN_DIR))
     return found
 
 
@@ -2500,7 +2582,7 @@ def validate_canvas_targets() -> None:
         if not _is_planned(plan_id):
             log(f"Lesson plans go to module '{PLAN_MODULE_NAME}' (ID {plan_id}).")
     kinds = {kind for kind, on in (("checkpoint", UPLOAD_CHECKPOINTS), ("activity", UPLOAD_ACTIVITIES),
-                                   ("exam", UPLOAD_EXAMS)) if on}
+                                   ("exam", UPLOAD_EXAMS), ("semester", UPLOAD_EXAMS)) if on}
     if kinds:
         resolve_group_targets(kinds)
 
@@ -2516,7 +2598,7 @@ def validate_canvas_targets() -> None:
 #     so a group someone picked by hand is never overridden.
 #   * A chosen group that can't be found is never guessed at; those quizzes stay where Canvas put them.
 
-QUIZ_KINDS = ("checkpoint", "activity", "exam")
+QUIZ_KINDS = ("checkpoint", "activity", "exam", "semester")
 IMPORTED_GROUP_NAME = "Imported Assignments"
 GROUP_TARGETS: dict[str, dict[str, Any]] = {}   # kind -> Canvas group, worked out at the start of a run.
 _GROUP_NAMES: dict[str, str] = {}               # group ID -> name, for readable log lines.
@@ -2548,6 +2630,20 @@ def create_assignment_group(course_id: str, name: str, weight: float) -> dict[st
     log(f"Created gradebook group '{created.get('name', name)}' ({percent_text(created.get('group_weight', weight))}) "
         f"in course {course_id}.")
     return created
+
+
+def update_assignment_group(course_id: str, group_id: Any, changes: dict[str, Any]) -> dict[str, Any]:
+    """Rename a gradebook group or change its percentage. Only after a preview and APPLY. Never deletes."""
+    updated = api_request("PUT", f"/courses/{course_id}/assignment_groups/{group_id}", form_body=changes)
+    if not isinstance(updated, dict) or str(updated.get("id")) != str(group_id):
+        raise CanvasError(f"Canvas did not confirm the change to gradebook group {group_id}: {updated}")
+    if "name" in changes and _cell_text(updated.get("name")) != changes["name"]:
+        raise CanvasError(f"Canvas did not confirm the new name '{changes['name']}' for group {group_id}.")
+    if "group_weight" in changes and abs(float(updated.get("group_weight") or 0) - float(changes["group_weight"])) > 0.001:
+        raise CanvasError(f"Canvas did not confirm the new percentage for '{updated.get('name')}'.")
+    log(f"Updated gradebook group {group_id} in course {course_id}: "
+        + ", ".join(f"{k}={v!r}" for k, v in changes.items()))
+    return updated
 
 
 def group_choice_for(kind: str) -> dict[str, Any] | None:
@@ -4170,8 +4266,8 @@ def configure_sort(live: bool) -> None:
 def quiz_kinds_in(options: dict[str, Any]) -> list[str]:
     """Which kinds of quiz a Run tab choice would upload."""
     types = effective_types(options)
-    return [kind for kind, key in (("checkpoint", "checkpoints"), ("activity", "activities"), ("exam", "exams"))
-            if key in types]
+    return [kind for kind, key in (("checkpoint", "checkpoints"), ("activity", "activities"), ("exam", "exams"),
+                                   ("semester", "exams")) if key in types]
 
 
 def effective_types(options: dict[str, Any]) -> set[str]:
@@ -4405,6 +4501,43 @@ def restart_program() -> None:
     subprocess.Popen([sys.executable, str(entry)], cwd=str(APP_DIR))
 
 
+if tk is not None:
+    class FlatButton(tk.Label):
+        """A colored button. A label is used because Mac buttons ignore colors."""
+
+        def __init__(self, parent: tk.Misc, command: Callable[[], None], **options: Any) -> None:
+            super().__init__(parent, cursor="hand2", **options)
+            self._command = command
+            self._colors = ("#2e7d5b", "#24654a")
+            self.bind("<Button-1>", lambda _e: self._click())
+            self.bind("<Enter>", lambda _e: self._hover(True))
+            self.bind("<Leave>", lambda _e: self._hover(False))
+
+        def set_colors(self, normal: str, hover: str) -> None:
+            self._colors = (normal, hover)
+            self.config(bg=normal, fg="white", activebackground=hover, activeforeground="white",
+                        disabledforeground="#dfe7e3")
+
+        def _hover(self, inside: bool) -> None:
+            if str(self.cget("state")) != "disabled":
+                self.config(bg=self._colors[1 if inside else 0])
+
+        def _click(self) -> None:
+            if str(self.cget("state")) != "disabled":
+                self._command()
+
+    class BusyBar(ttk.Progressbar):
+        """A progress bar that only shows while something is running."""
+
+        def start(self, interval: int | None = None) -> None:
+            self.pack(side="right", padx=12, after=self.place_after)
+            super().start(interval)
+
+        def stop(self) -> None:
+            super().stop()
+            self.pack_forget()
+
+
 class App(tk.Tk if tk else object):  # type: ignore[misc]
     def __init__(self) -> None:
         super().__init__()
@@ -4444,16 +4577,38 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self._fonts()
         self._apply_theme()
         self._make_vars()
+        # Navy inset frame surrounds the ENTIRE application area (header, tabs, and
+        # status bar), rather than only outlining the notebook. Windows owns the
+        # native title-bar/window frame, so this is the reliable in-client border.
+        self.configure(bg="#17365d")
+        self.window_border = tk.Frame(self, bg="#17365d", bd=0, highlightthickness=0)
+        self.window_border.pack(fill="both", expand=True)
+        # Keep all application widgets on an inset surface so the navy surround
+        # remains a clearly visible 10-pixel border on every side of the window.
+        self.app_surface = tk.Frame(self.window_border, bg=self.colors.get("background", "#f4f6f8"),
+                                    bd=0, highlightthickness=0)
+        self.app_surface.pack(fill="both", expand=True, padx=10, pady=10)
         self._build_header()
-        self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill="both", expand=True, padx=14, pady=(10, 0))
+        self._build_checklist()
+        self.notebook_frame = tk.Frame(self.app_surface, bg=self.colors.get("background", "#f4f6f8"),
+                                      bd=0, highlightthickness=0)
+        self.notebook_frame.pack(fill="both", expand=True, padx=3, pady=3)
+        self.notebook = ttk.Notebook(self.notebook_frame)
+        self.notebook.pack(fill="both", expand=True, padx=2, pady=2)
         self.page_canvases: list[tk.Canvas] = []
         self.page_run, self.tab_run = self._scroll_page()
         self.page_setup, self.tab_setup = self._scroll_page()
         self.page_look, self.tab_look = self._scroll_page()
-        self.notebook.add(self.page_run, text="  Run  ")
-        self.notebook.add(self.page_setup, text="  Course setup  ")
-        self.notebook.add(self.page_look, text="  Names & look  ")
+        # Colored tab icons are tiny embedded GIFs decoded by Tk itself. This avoids
+        # relying on Windows/Tk's color-emoji font support and adds no third-party package.
+        self._tab_icons = [
+            tk.PhotoImage(data="iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAYAAAByDd+UAAADyUlEQVR4nM2WTW8TVxSG3xmPE3tcZ2xN49i16gSUtEBgXNUIAixc3LQBYRY1SRdsIrHLP+hP6D+gKyQ2XRjqTbwopriyqgaKFNO4AVWQUqgaxU40cuww42DPRxfmOv64kw+pQry7uXPmPnfOe8+5F3jLYvaMiEY55HIaeQycvWZ2h6wt3Nh7njfiLN9E4jwW06pLHhAVoERgQSlGizbboAyAnkURsbRBITzrEQ1+5dCFb6qCN1gUpRkqhSb3kfiEZ/yrsHDiqndfQCE86+FYNe37aCIQlD5ziCMSOJ6fF8OJ83vBvOHEDx9GLi4EP5n83W7X7grhWU93TEfuhRNXvXa7dndwbCIy4AtBb2zD1ueEUi5i49lDFabJsza6C9tK5fbg6Klpj3/EZLk+s1L8m11/ev9XzeDjlaWbmySu42vGqIWGjk5G3O9/YGivFRYA9HoNLq8fMmvjAeDTL7/ugeUzSThcwrTgH4Zh6IzxWmEGfCEAOLf+9METROKjWEyr3UBG1xu8CcDQ6gwYFjANrBaysAIRkXf5TBIAEJRi0BvbEIePNbYr6+/JP36rUlMKNH0YHD2dEPzD+PdRZleQlfKZJEInL0EtlyC/KKBSXvUrYlVGLqf1GFJeSl0BmFsApg9MahPxXVPVy8ryfImMt/6QVtBWf0dSt1dMXdmMyUupn9vHOQLrLmjiHQ30+M711tj41JwluM/lyQbOXgOw042ohb9ayFquvB1GeyYi3welGIJSrJVBKpCmfCZpOfnjO9c70ryb9g38v/TWgRzQMtSywwNNT8an5qhpHZ+a23e99hS+GE6c55zuNMva+O5JDrJLuz0lu7Sj8EVpJsY5+fnBsVO8/Ndiz+rIpARCA9Eg7WoORKOcSx4QBW+wKI5I4L1D0Ou1XctjN+UzSbgDH2Nj5bdUs3PtqLlpcjlNWZ4v9bs8W0LgcEOv1w4M6ZbHP2IGjn+ecB+Jn0GbdTspjcT5aun5K8dLn5uchcHwZMuL/fxp+2nBcn0mAzA2m11F24bsPIBbp/2Zc4L/kGFodWaz+ILZWHl42+ESpq3ABBQ6eQl6vQab3YHq+j/YePZgsdHgvqj88X2ZCiRQu63209DRaMQEsLZ8L1VeSl0h/ZbWY+vKZoxzutO+sdO8EDjckF8+sdNOeyoQaF41GKMW0vUGv/Vn+j5gfWNbLWSxtnCDEaWZWL8g3ut3ebaqpeevNMN5rBsGWFwT36SgbLUgmuTCrazr+GW/8st3JUTiPB4lVVqc9b20qZbZVt2ovdYUsSoDALm/vBP6DxKHnUog4SqZAAAAAElFTkSuQmCC"),
+            tk.PhotoImage(data="iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAYAAAByDd+UAAACQ0lEQVR4nO2WwWsTQRTGvxWhuaQXqaCSliVB+gcIKbSWbmDoIcUaIdgiKBS9tHgKxZSSihEREU/iqUoTQUxaSCp4kUgKwUOEnjxKYdFSDwUvLYTQy/PQznQnOzubNNKD+IOBfbNv37fvzczbBf7zlzE6cY5aCVLNf90otx3H19EpUq+WXPcHrHUAwAXjbcfiSrHVcJhWw2FS0T9WpuFsg4azDeofKxMRkVcVOGd0Yqmf38BME8w0sRaJuDILxcaFHYqNY8BaR71a8iy9p6BTjKMS9UIn6qp31EpQvVrCWiQiCQJAxbbRSA4Ke6l+V2S5Xf2EHxvXJf+h2A3XmkoGF+M4RbnY1P0HUtDLt34DALJDrwEAd55+1IqeVWQtSG5tiTJeq60ofb6/O3d0dfgi+YUJzAf2AAC7D2suf7GGrdlxGslBTzEV84E9BJmJIDNx/tGoaz09d+lJCC0vIsiO152LOlGW1DAMUfPmTk17rjrFlaFTDAACl0aN1Mgv8KFj+94T7FdsYe9XbNc6Shm2igHAnFmgq1cmhZ0a+YAXXy5qRUPLiwB8Nk1XPVAh+rzZq7zX9aYpZhiKGdZtGJk5s0B8NHdqYuRneuhgs48ONvsoP9Mj5nPpuGjwrS1Oe/A5r+wpA5B3bDHDMD17XLbp2V68zzDcfFzRxmq7pO0ej8LLZ6K9qXppWxAR5dJxyqXj2pLqSsnxVSci6cH8woQcYPczAOD2m6aYO3FmUSuh/NLr8Pvid/1PwzPi+GV26n9t/z5/APYla1itfXObAAAAAElFTkSuQmCC"),
+            tk.PhotoImage(data="iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAYAAAByDd+UAAAA1klEQVR42r2WMQ6DMAxFbYuxrHTjHExcoFfgBpyHG3AFLsDEOdhgZamqSu3akkTEsR2PiZSnF8XOx+frfYOMRZC5itBG3TeH9PB1WMrzGvqutO6bA9pKrjPvDpTMYAAAbeXcFJnBAlAyhXmg0a906ybM3hZbN6EUnNSHEmhy46faiicNF6oy2ji2qrM0Bqo+vK9sC23gfXx8shlewdQMY0BqhhyYyJALEhmmwtiGEhDbUAP2B1yHpYR5t/mAf7INOSlLG3oKUuSNdlpQT2rDUPLOmkst6wtTsGYT4YrQ/wAAAABJRU5ErkJggg=="),
+        ]
+        self.notebook.add(self.page_setup, text="Course Setup", image=self._tab_icons[0], compound="left")
+        self.notebook.add(self.page_look, text="Names & Look", image=self._tab_icons[1], compound="left")
+        self.notebook.add(self.page_run, text="Run", image=self._tab_icons[2], compound="left")
         self._build_run_tab()
         self._build_setup_tab()
         self._build_look_tab()
@@ -4471,6 +4626,11 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.after(80, self._drain_events)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(250, self._startup)
+        # Sun Valley recolors every plain (non-themed) box when its theme loads or changes,
+        # which wiped out the navy header, frame, badge, and run button. Paint them again after it.
+        self.bind("<<ThemeChanged>>", lambda e: self.after_idle(self._paint_chrome) if e.widget is self else None,
+                  add="+")
+        self.after(300, self._paint_chrome)
 
     # ------------------------------------------------------------ setup
     def _fonts(self) -> None:
@@ -4482,7 +4642,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             family = self._fit_sun_valley_fonts()
             size = 10
         else:
-            if sys.platform not in ("win32", "darwin") and "clam" in style.theme_names():
+            if "clam" in style.theme_names():
                 style.theme_use("clam")
             base = tkfont.nametofont("TkDefaultFont")
             family = base.actual()["family"]
@@ -4529,11 +4689,31 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             except tk.TclError:
                 pass
         c = self.colors = PALETTES[self.appearance]
-        # Theme settings belong to one theme, so these are re-applied after every switch.
-        style.configure("TLabelframe.Label", font=self.font_head, foreground=c["ink"])
+        # Explicit, high-contrast notebook styling.  Keep selected text dark so it
+        # remains readable even if a Windows theme ignores the selected background.
+        # The clam theme (selected in _fonts when Sun Valley is unavailable) honors
+        # these border and color settings instead of delegating them to Windows UXTheme.
+        navy = "#17365d"
+        selected_fill = "#e8f0ff" if self.appearance == "light" else "#263b59"
+        hover_fill = "#dbeafe" if self.appearance == "light" else "#34465e"
+        style.configure("TNotebook", background=c["surface"], borderwidth=2,
+                        relief="solid", tabmargins=(3, 6, 3, 0), bordercolor=navy)
+        style.configure("TNotebook.Tab", font=(self.family, 10, "bold"), padding=(18, 10),
+                        background=c["surface"], foreground=c["ink"], borderwidth=2,
+                        bordercolor=navy, lightcolor=navy, darkcolor=navy, focuscolor=navy)
+        style.map("TNotebook.Tab",
+                  background=[("selected", selected_fill), ("active", hover_fill)],
+                  foreground=[("selected", "#17365d" if self.appearance == "light" else "#f3f6fc"),
+                              ("active", c["ink"])],
+                  bordercolor=[("selected", navy), ("!selected", c["border"])],
+                  lightcolor=[("selected", navy)], darkcolor=[("selected", navy)],
+                  relief=[("selected", "solid"), ("!selected", "flat")])
+        style.configure("TLabelframe", borderwidth=1, relief="solid")
+        style.configure("TLabelframe.Label", font=self.font_head, foreground=("#2563eb" if self.appearance == "light" else "#8ab4ff"))
         style.configure("Hint.TLabel", foreground=c["muted"], font=self.font_small)
         style.configure("Muted.TLabel", foreground=c["muted"])
         style.configure("Good.TLabel", foreground=c["done"])
+        style.configure("Next.TLabel", foreground=c["would"], font=self.font_head)
         style.configure("Bad.TLabel", foreground=c["error"])
         style.configure("Warn.TLabel", foreground=c["warn"])
         style.configure("Run.TButton", font=self.font_run, padding=(22, 9))
@@ -4706,19 +4886,103 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.v_course.trace_add("write", lambda *_: self._refresh_group_widgets())
 
     def _build_header(self) -> None:
-        header = tk.Frame(self, bg=HEADER_BG)
+        header = tk.Frame(self.app_surface, bg=HEADER_BG)
         header.pack(fill="x")
+        header.grid_columnconfigure(0, weight=1)
+        header.grid_columnconfigure(1, weight=2)
+        header.grid_columnconfigure(2, weight=1)
+
         left = tk.Frame(header, bg=HEADER_BG)
-        left.pack(side="left", padx=20, pady=8)
-        tk.Label(left, text=APP_TITLE, font=self.font_title, bg=HEADER_BG, fg="white").pack(anchor="w")
-        self.lbl_course = tk.Label(left, text="", font=self.font_body, bg=HEADER_BG, fg=HEADER_SUB)
-        self.lbl_course.pack(anchor="w")
+        left.grid(row=0, column=0, sticky="w", padx=20, pady=10)
+        title = tk.Label(left, text=APP_TITLE, font=self.font_title, bg=HEADER_BG, fg="white")
+        title.pack(anchor="w")
+
+        # Course identity is centered in the header instead of taking a second line
+        # beneath the application title. The name is filled from Canvas when available.
+        center = tk.Frame(header, bg=HEADER_BG)
+        center.grid(row=0, column=1, sticky="ew", padx=12, pady=10)
+        self.lbl_course = tk.Label(center, text="", font=self.font_head, bg=HEADER_BG,
+                                   fg="white", anchor="center", justify="center")
+        self.lbl_course.pack(fill="x")
+
         self.badge = tk.Label(header, text="", font=self.font_head, fg="white", padx=14, pady=6)
-        self.badge.pack(side="right", padx=20)
+        self.badge.grid(row=0, column=2, sticky="e", padx=20, pady=8)
+        self.header_widgets = [header, left, title, center, self.lbl_course]
+
+    # (step key, label, tab index in the notebook, section to scroll to)
+    CHECKLIST = [("connect", "Connect", 0, "frm_conn"), ("course", "Course & folder", 0, "frm_conn"),
+                 ("look", "Names & look", 1, ""), ("groups", "Gradebook groups", 0, "frm_grades"),
+                 ("upload", "Upload", 2, ""), ("sheet", "Spreadsheet", 2, "frm_sheet")]
+
+    def _build_checklist(self) -> None:
+        """A new-course checklist across the top: ticks itself, and each step opens its spot."""
+        strip = ttk.Frame(self.app_surface, padding=(16, 8, 16, 2))
+        strip.pack(fill="x")
+        ttk.Label(strip, text="New course:", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+        self.check_labels: dict[str, ttk.Label] = {}
+        for number, (key, text, _tab, _section) in enumerate(self.CHECKLIST, start=1):
+            if number > 1:
+                ttk.Label(strip, text="›", style="Muted.TLabel").pack(side="left", padx=6)
+            label = ttk.Label(strip, text=f"{number} {text}", cursor="hand2")
+            label.pack(side="left")
+            label.bind("<Button-1>", lambda _e, k=key: self._checklist_go(k))
+            self.check_labels[key] = label
+        self.after(500, self._refresh_checklist)
+
+    def _checklist_done(self) -> dict[str, bool]:
+        folder_text = self.v_folder.get().strip()
+        folder = Path(folder_text) if folder_text else None
+        has_folder = bool(folder and folder.is_dir())
+        cid = course_id_from_text(self.v_course.get())
+        groups = self.settings.get("assignment_groups") or {}
+        state = folder / ".canvas_lesson_uploader_state.json" if has_folder else None
+        sheet = self.v_sheet.get().strip()
+        return {
+            "connect": bool(self.v_url.get().strip() and self.v_token.get().strip()),
+            "course": cid.isdigit() and has_folder,
+            "look": bool(has_folder and (folder / COURSE_SETTINGS_NAME).is_file()),
+            "groups": str(groups.get("course_id") or "") == cid and all(groups.get(k) for k in ("checkpoint", "activity", "exam")),
+            "upload": bool(state and state.is_file() and state.stat().st_size > 2),
+            "sheet": bool(sheet and Path(sheet).is_file()),
+        }
+
+    def _refresh_checklist(self) -> None:
+        """Re-checked every couple of seconds, so steps tick as soon as they are done."""
+        try:
+            done = self._checklist_done()
+        except OSError:
+            done = {}
+        next_step = next((key for key, *_ in self.CHECKLIST if not done.get(key)), "")
+        for number, (key, text, *_rest) in enumerate(self.CHECKLIST, start=1):
+            if done.get(key):
+                self.check_labels[key].config(text=f"✓ {text}", style="Good.TLabel")
+            elif key == next_step:
+                self.check_labels[key].config(text=f"{number} {text}", style="Next.TLabel")
+            else:
+                self.check_labels[key].config(text=f"{number} {text}", style="Muted.TLabel")
+        self.after(2000, self._refresh_checklist)
+
+    def _checklist_go(self, key: str) -> None:
+        step = next(s for s in self.CHECKLIST if s[0] == key)
+        tab, section = step[2], step[3]
+        if self.running and tab != 0:
+            return   # The other tabs are locked while a run is working.
+        self.notebook.select(tab)
+        widget = getattr(self, section, None) if section else None
+        if widget is None:
+            return
+        pages = {0: self.page_canvases[1], 1: self.page_canvases[2], 2: self.page_canvases[0]}
+        canvas = pages[tab]
+
+        def scroll() -> None:
+            total = max(1, canvas.bbox("all")[3] if canvas.bbox("all") else 1)
+            y = widget.winfo_rooty() - canvas.winfo_rooty() + canvas.canvasy(0)
+            canvas.yview_moveto(max(0.0, (y - 8) / total))
+        self.after(60, scroll)
 
     def _build_statusbar(self) -> None:
-        bar = ttk.Frame(self, padding=(16, 6))
-        bar.pack(fill="x", side="bottom", before=self.notebook)   # Always visible, even on small screens.
+        bar = ttk.Frame(self.app_surface, padding=(16, 6))
+        bar.pack(fill="x", side="bottom", before=self.notebook_frame)   # Keep the status bar inside the navy surround.
         self.lbl_status = ttk.Label(bar, text="", style="Hint.TLabel")
         self.lbl_status.pack(side="left")
         ttk.Button(bar, text="Check for updates", command=lambda: self._check_updates(manual=True)).pack(side="right")
@@ -4738,7 +5002,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         tab = self.tab_run
         tab.columnconfigure(0, weight=3, uniform="cols")
         tab.columnconfigure(1, weight=2, uniform="cols")
-        tab.rowconfigure(2, weight=1)
+        tab.rowconfigure(3, weight=1)
 
         what = ttk.LabelFrame(tab, text="What would you like to do?", padding=(10, 6))
         what.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
@@ -4749,7 +5013,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             self.task_radios[key] = radio
         self.lbl_task_hint = ttk.Label(what, text="", style="Hint.TLabel", wraplength=560, justify="left")
         self.lbl_task_hint.grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 2))
-        inner = ttk.Frame(what)
+        inner = self.frm_types = ttk.Frame(what)
         inner.grid(row=5, column=0, columnspan=2, sticky="w")
         for index, type_key in enumerate(UPLOAD_TYPES):
             check = ttk.Checkbutton(inner, text=type_key, variable=self.v_types[type_key])
@@ -4776,19 +5040,33 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.lbl_scope_hint = ttk.Label(where, text="", style="Hint.TLabel", wraplength=380, justify="left")
         self.lbl_scope_hint.grid(row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
+        sheet = self.frm_sheet = ttk.LabelFrame(tab, text="Settings spreadsheet (after your first upload)",
+                                                padding=(10, 6))
+        sheet.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        sheet.columnconfigure(1, weight=1)
+        ttk.Label(sheet, text="Spreadsheet").grid(row=0, column=0, sticky="w")
+        ttk.Entry(sheet, textvariable=self.v_sheet).grid(row=0, column=1, sticky="ew", padx=8)
+        ttk.Button(sheet, text="Browse…", command=self._browse_sheet).grid(row=0, column=2)
+        ttk.Button(sheet, text="Create settings spreadsheet…", command=self._create_sheet_dialog
+                   ).grid(row=0, column=3, padx=(8, 0))
+        ttk.Label(sheet, style="Hint.TLabel",
+                  text="For due dates, points, publishing, and completion rules. Create it once your course is "
+                       "uploaded (it reads Canvas), edit it, then run \"Settings spreadsheet only\"."
+                  ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
         action = ttk.Frame(tab, padding=(0, 10, 0, 0))
-        action.grid(row=1, column=0, columnspan=2, sticky="ew")
+        action.grid(row=2, column=0, columnspan=2, sticky="ew")
         ttk.Radiobutton(action, text="Preview only (recommended): changes nothing",
                         value="preview", variable=self.v_mode).pack(side="left")
         ttk.Radiobutton(action, text="Apply changes to Canvas (you'll type APPLY)",
                         value="live", variable=self.v_mode).pack(side="left", padx=(18, 0))
         ttk.Button(action, text="Open full log", command=self._open_log).pack(side="right")
-        self.btn_run = ttk.Button(action, text="Run preview", style="Run.Accent.TButton" if sv_ttk else "Run.TButton",
-                                  command=self._start_run)
+        self.btn_run = FlatButton(action, command=self._start_run, text="Run preview", font=self.font_run,
+                                  padx=24, pady=9)
         self.btn_run.pack(side="right", padx=(0, 10))
 
         progress = ttk.LabelFrame(tab, text="Progress", padding=8)
-        progress.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(10, 0))
+        progress.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(10, 0))
         progress.columnconfigure(0, weight=1)
         progress.rowconfigure(1, weight=1)
         top = ttk.Frame(progress)
@@ -4796,9 +5074,10 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.lbl_summary = ttk.Label(top, text="Nothing has run yet.", font=self.font_body)
         self.lbl_summary.pack(side="left")
         ttk.Button(top, text="Clear", command=self._clear_log).pack(side="right")
-        ttk.Button(top, text="Copy", command=self._copy_log).pack(side="right", padx=(0, 6))
-        self.bar = ttk.Progressbar(top, mode="indeterminate", length=140)
-        self.bar.pack(side="right", padx=12)
+        copy_button = ttk.Button(top, text="Copy", command=self._copy_log)
+        copy_button.pack(side="right", padx=(0, 6))
+        self.bar = BusyBar(top, mode="indeterminate", length=140)
+        self.bar.place_after = copy_button   # Shown next to Copy only while a run is working.
         log_box, self.txt_log = self._text_box(progress, height=3, wrap="word", font=self.font_mono,
                                                padx=10, pady=8, state="disabled")
         log_box.grid(row=1, column=0, sticky="nsew", pady=(6, 0))
@@ -4815,13 +5094,14 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         tab = self.tab_setup
         tab.columnconfigure((0, 1), weight=1, uniform="setup")
 
-        conn = ttk.LabelFrame(tab, text="Connect to Canvas (one time)", padding=10)
+        conn = ttk.LabelFrame(tab, text="1   Connect to Canvas (one time)", padding=10)
         conn.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        self.frm_conn = conn
         conn.columnconfigure(1, weight=1)
         ttk.Label(conn, text="Canvas address").grid(row=0, column=0, sticky="w")
         ttk.Entry(conn, textvariable=self.v_url).grid(row=0, column=1, columnspan=2, sticky="ew", padx=8, pady=2)
         ttk.Label(conn, style="Hint.TLabel",
-                  text="The start of your Canvas web address, like https://yourschool.instructure.com",
+                  text="Like https://yourschool.instructure.com",
                   wraplength=320
                   ).grid(row=1, column=1, columnspan=2, sticky="w", padx=8)
         ttk.Label(conn, text="Access token").grid(row=2, column=0, sticky="w", pady=(8, 0))
@@ -4831,9 +5111,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                         command=lambda: self.ent_token.config(show="" if self.v_show_token.get() else "•")
                         ).grid(row=2, column=2, sticky="w", pady=(8, 2))
         ttk.Label(conn, style="Hint.TLabel", justify="left",
-                  text="In Canvas: Account (your picture) > Settings > + New Access Token. Copy the long code and "
-                       "paste it here. It is saved privately in canvas_config.txt next to this program (never in a "
-                       "course folder) and works for all your courses. Never share that file.", wraplength=320
+                  text="In Canvas: Account > Settings > + New Access Token. Paste it here. "
+                       "It stays private on this computer.", wraplength=320
                   ).grid(row=3, column=1, columnspan=2, sticky="w", padx=8)
         row = ttk.Frame(conn)
         row.grid(row=4, column=1, columnspan=2, sticky="w", padx=8, pady=(8, 0))
@@ -4841,13 +5120,13 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.lbl_conn = ttk.Label(row, text="", wraplength=300, justify="left")
         self.lbl_conn.pack(side="left", padx=10)
 
-        course = ttk.LabelFrame(tab, text="Your course", padding=10)
+        course = ttk.LabelFrame(tab, text="2   Your course", padding=10)
         course.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
         course.columnconfigure(1, weight=1)
         ttk.Label(course, text="Course ID").grid(row=0, column=0, sticky="w")
         ttk.Entry(course, textvariable=self.v_course, width=16).grid(row=0, column=1, sticky="w", padx=8, pady=2)
         ttk.Label(course, style="Hint.TLabel",
-                  text="The number after /courses/ in your course's web address. Pasting the whole address works too.",
+                  text="The number after /courses/ in the address (or paste the whole address).",
                   wraplength=320
                   ).grid(row=1, column=1, columnspan=2, sticky="w", padx=8)
         ttk.Label(course, text="Course folder").grid(row=2, column=0, sticky="w", pady=(8, 0))
@@ -4858,44 +5137,28 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.cmb_folder.bind("<Return>", lambda _e: self._commit_folder())
         self.cmb_folder.bind("<FocusOut>", lambda _e: self._commit_folder())
         ttk.Button(course, text="Browse…", command=self._browse_folder).grid(row=2, column=2, pady=(8, 2))
-        self.lbl_folder = ttk.Label(course, text="", style="Hint.TLabel", wraplength=320)
-        self.lbl_folder.grid(row=3, column=1, columnspan=2, sticky="w", padx=8)
-        ttk.Label(course, style="Hint.TLabel", wraplength=320, justify="left",
-                  text="The folder that holds your Unit folders. Each course folder remembers its own course ID, "
-                       "spreadsheet, and look. Use the arrow to switch between courses you've used before."
-                  ).grid(row=6, column=1, columnspan=2, sticky="w", padx=8, pady=(8, 0))
-        ttk.Label(course, text="Settings spreadsheet").grid(row=4, column=0, sticky="w", pady=(8, 0))
-        ttk.Entry(course, textvariable=self.v_sheet).grid(row=4, column=1, sticky="ew", padx=8, pady=(8, 2))
-        ttk.Button(course, text="Browse…", command=self._browse_sheet).grid(row=4, column=2, pady=(8, 2))
-        ttk.Label(course, style="Hint.TLabel",
-                  text="Optional. Only needed for due dates, points, publishing, and completion requirements.",
-                  wraplength=320
-                  ).grid(row=5, column=1, columnspan=2, sticky="w", padx=8)
-        ttk.Button(course, text="Create settings spreadsheet…", command=self._create_sheet_dialog
-                   ).grid(row=7, column=1, columnspan=2, sticky="w", padx=8, pady=(12, 2))
-        ttk.Label(course, style="Hint.TLabel", wraplength=320, justify="left",
-                  text="Makes a new spreadsheet filled in from your Canvas course, ready to edit. "
-                       "It only reads Canvas and never replaces an existing file."
-                  ).grid(row=8, column=1, columnspan=2, sticky="w", padx=8)
-        ttk.Button(course, text="Organize loose files into folders…", command=self._organize_dialog
-                   ).grid(row=9, column=1, columnspan=2, sticky="w", padx=8, pady=(12, 2))
-        ttk.Label(course, style="Hint.TLabel", wraplength=320, justify="left",
-                  text="Keep all your files in one folder? Name them like 'Lesson 2.1 Plan' and this sorts "
-                       "them into Unit and Lesson folders for you. You'll see the list before anything moves."
-                  ).grid(row=10, column=1, columnspan=2, sticky="w", padx=8)
+        folder_info = ttk.Frame(course)
+        folder_info.grid(row=3, column=1, columnspan=2, sticky="w", padx=8)
+        ttk.Label(folder_info, style="Hint.TLabel", wraplength=320, justify="left",
+                  text="The folder holding your Unit folders. Use the arrow to switch courses.").pack(anchor="w")
+        self.lbl_folder = ttk.Label(folder_info, text="", style="Hint.TLabel", wraplength=320)
+        self.lbl_folder.pack(anchor="w")
+        ttk.Label(course, style="Muted.TLabel", wraplength=420, justify="left",
+                  text="Next: set your words on the Names & Look tab. The settings spreadsheet is on the "
+                       "Run tab, for after your first upload."
+                  ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(14, 0))
 
-        modules = ttk.LabelFrame(tab, text="Modules and pages", padding=10)
+        modules = ttk.LabelFrame(tab, text="3   Modules and pages", padding=10)
         modules.grid(row=1, column=0, sticky="nsew", padx=(0, 8), pady=(12, 0))
         ttk.Checkbutton(modules, text="Create missing modules for me", variable=self.v_create_missing).pack(anchor="w")
         ttk.Label(modules, style="Hint.TLabel",
-                  text="If a unit module or the lesson plans module doesn't exist yet, it is added as unpublished "
-                       "(hidden from students) at the end of the module list.", wraplength=420, justify="left").pack(anchor="w", padx=22)
+                  text="Added unpublished (hidden from students) at the end.", wraplength=420, justify="left").pack(anchor="w", padx=22)
         ttk.Checkbutton(modules, text="Publish new HTML lesson pages right away",
                         variable=self.v_publish_pages).pack(anchor="w", pady=(6, 0))
         ttk.Label(modules, style="Hint.TLabel",
-                  text="Leave this off to keep new pages hidden until you publish them yourself.").pack(anchor="w", padx=22)
+                  text="Off: new pages stay hidden until you publish them.").pack(anchor="w", padx=22)
 
-        slides = ttk.LabelFrame(tab, text="Presentations", padding=10)
+        slides = ttk.LabelFrame(tab, text="4   Presentations", padding=10)
         slides.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=(12, 0))
         slides.columnconfigure(1, weight=1)
         ttk.Label(slides, text="PowerPoints in lesson folders:").grid(row=0, column=0, columnspan=3, sticky="w")
@@ -4908,9 +5171,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         ttk.Entry(slides, textvariable=self.v_drive_folder).grid(row=4, column=1, sticky="ew", padx=8, pady=(8, 2))
         ttk.Button(slides, text="Connect Google", command=self._connect_google).grid(row=4, column=2, pady=(8, 2))
         ttk.Label(slides, style="Hint.TLabel", justify="left", wraplength=440,
-                  text="Optional. Paste the link to your course folder in Google Drive to show Google Slides "
-                       "already there, matched by their Unit and Lesson numbers. A link file in a lesson folder "
-                       "(drag a link in, or a text file named 'slides link') always works.").grid(
+                  text="Optional: a Google Drive folder link; its Slides are matched by Unit and Lesson number. "
+                       "A link file in a lesson folder always works.").grid(
             row=5, column=0, columnspan=3, sticky="w")
         self.lbl_google = ttk.Label(slides, text="", wraplength=440, justify="left")
         self.lbl_google.grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
@@ -4918,65 +5180,83 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         always = ttk.Frame(modules, padding=(0, 14, 0, 0))
         always.pack(fill="x", anchor="w")
         ttk.Label(always, wraplength=460, justify="left", style="Muted.TLabel",
-                  text="Always on: answer keys are hidden from students, nothing in Canvas is ever deleted, "
-                       "and if two Canvas items look alike the program skips them instead of guessing.").pack(anchor="w")
+                  text="Always on: answer keys stay hidden, nothing is deleted, look-alikes are skipped.").pack(anchor="w")
         ttk.Button(always, text="Save setup", style=self.accent, command=self._save_setup).pack(anchor="w", pady=(10, 0))
         self.v_folder.trace_add("write", lambda *_: self._refresh_units())
 
-        grades = ttk.LabelFrame(tab, text="Gradebook groups for quizzes", padding=10)
+        grades = ttk.LabelFrame(tab, text="5   Gradebook groups for quizzes", padding=10)
         grades.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
-        grades.columnconfigure(2, weight=1)
-        ttk.Label(grades, style="Hint.TLabel", wraplength=860, justify="left",
-                  text=f"Canvas puts uploaded quizzes in a group called \"{IMPORTED_GROUP_NAME}\". If your course "
-                       "uses weighted grading, that group usually counts 0%. Choose where each kind of quiz belongs "
-                       "and the program puts new quizzes there as it uploads them. Your choices save right away."
-                  ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        self.frm_grades = grades
+        grades.columnconfigure((0, 1), weight=1, uniform="grades")
+        ttk.Label(grades, style="Hint.TLabel", wraplength=900, justify="left",
+                  text=f"Canvas puts uploaded quizzes in \"{IMPORTED_GROUP_NAME}\" (often 0% of the grade). "
+                       "Set these before your first upload."
+                  ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        # Left: where each kind of new quiz goes.
+        pick = ttk.Frame(grades)
+        pick.grid(row=1, column=0, sticky="nw", padx=(0, 18))
+        ttk.Label(pick, text="Where new quizzes go", font=self.font_head).grid(row=0, column=0, columnspan=2,
+                                                                                sticky="w", pady=(0, 4))
         self.group_kind_labels: dict[str, ttk.Label] = {}
         self.cmb_groups: dict[str, ttk.Combobox] = {}
         for r, kind in enumerate(QUIZ_KINDS, start=1):
-            label = ttk.Label(grades, text="")
+            label = ttk.Label(pick, text="")
             label.grid(row=r, column=0, sticky="w", pady=2)
             self.group_kind_labels[kind] = label
-            combo = ttk.Combobox(grades, textvariable=self.v_group[kind], state="readonly", width=42)
+            combo = ttk.Combobox(pick, textvariable=self.v_group[kind], state="readonly", width=32)
             combo.grid(row=r, column=1, sticky="w", padx=8, pady=2)
             combo.bind("<<ComboboxSelected>>", lambda _e, k=kind: self._group_picked(k))
             self.cmb_groups[kind] = combo
-        buttons = ttk.Frame(grades)
-        buttons.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        ttk.Button(buttons, text="Load groups from Canvas",
-                   command=self._load_groups).pack(side="left")
+        buttons = ttk.Frame(pick)
+        buttons.grid(row=len(QUIZ_KINDS) + 1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Button(buttons, text="Load groups from Canvas", command=self._load_groups).pack(side="left")
         ttk.Button(buttons, text="Sort existing quizzes…", command=self._start_sort).pack(side="left", padx=(8, 0))
-        self.lbl_groups = ttk.Label(grades, text="", wraplength=860, justify="left")
-        self.lbl_groups.grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.lbl_groups = ttk.Label(pick, text="", wraplength=420, justify="left")
+        self.lbl_groups.grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(pick, style="Hint.TLabel", wraplength=420, justify="left",
+                  text=f"Choices save right away. Sort moves only quizzes still in \"{IMPORTED_GROUP_NAME}\" "
+                       "and previews first.").grid(row=7, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        # Missing a group? Add one right here: name, percentage, and which quizzes it's for.
-        ttk.Label(grades, text="Add a new group to Canvas", font=self.font_body
-                  ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(14, 2))
-        add = ttk.Frame(grades)
-        add.grid(row=7, column=0, columnspan=3, sticky="w")
+        # Right: the groups themselves, editable like a small spreadsheet.
+        edit = ttk.Frame(grades)
+        edit.grid(row=1, column=1, sticky="nw")
+        ttk.Label(edit, text="Your gradebook groups in Canvas", font=self.font_head).pack(anchor="w", pady=(0, 4))
+        head = ttk.Frame(edit)
+        head.pack(anchor="w")
+        ttk.Label(head, text="Name", style="Hint.TLabel", width=27).pack(side="left")
+        ttk.Label(head, text="Percent", style="Hint.TLabel").pack(side="left")
+        self.frm_group_rows = ttk.Frame(edit)
+        self.frm_group_rows.pack(anchor="w")
+        self.group_rows: list[tuple[dict[str, Any], tk.StringVar, tk.StringVar]] = []
+        self._group_rows_key = None
         self.v_new_group_name = tk.StringVar()
         self.v_new_group_weight = tk.StringVar()
         self.v_new_group_for = tk.StringVar()
         self.new_group_kinds: dict[str, str | None] = {}
-        ttk.Label(add, text="Name").pack(side="left")
-        ttk.Entry(add, textvariable=self.v_new_group_name, width=22).pack(side="left", padx=(6, 14))
-        ttk.Label(add, text="Percentage").pack(side="left")
+        add = ttk.Frame(edit)
+        add.pack(anchor="w", pady=(2, 0))
+        ttk.Entry(add, textvariable=self.v_new_group_name, width=26).pack(side="left")
         ttk.Entry(add, textvariable=self.v_new_group_weight, width=6).pack(side="left", padx=(6, 2))
-        ttk.Label(add, text="%").pack(side="left", padx=(0, 14))
-        ttk.Label(add, text="Use it for").pack(side="left")
-        self.cmb_new_group_for = ttk.Combobox(add, textvariable=self.v_new_group_for, state="readonly", width=18)
-        self.cmb_new_group_for.pack(side="left", padx=(6, 14))
+        ttk.Label(add, text="%").pack(side="left", padx=(0, 10))
+        ttk.Label(add, text="for", style="Hint.TLabel").pack(side="left")
+        self.cmb_new_group_for = ttk.Combobox(add, textvariable=self.v_new_group_for, state="readonly", width=16)
+        self.cmb_new_group_for.pack(side="left", padx=(6, 0))
         self.cmb_new_group_for.bind("<<ComboboxSelected>>", lambda _e: self._suggest_group_name())
-        ttk.Button(add, text="Add to Canvas…", command=self._add_group_clicked).pack(side="left")
-        self.lbl_new_group = ttk.Label(grades, text="", wraplength=860, justify="left")
-        self.lbl_new_group.grid(row=8, column=0, columnspan=3, sticky="w", pady=(4, 0))
-        ttk.Label(grades, style="Hint.TLabel", wraplength=860, justify="left",
-                  text="Load groups only reads Canvas. Adding a group shows you a preview and asks you to type "
-                       "APPLY; nothing in Canvas is ever deleted. Sort existing quizzes moves quizzes this program "
-                       f"already uploaded, but only ones still in \"{IMPORTED_GROUP_NAME}\", and it runs as a "
-                       "preview first. The Assignment group column in your settings spreadsheet still works for "
-                       "one-off exceptions."
-                  ).grid(row=9, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Label(edit, style="Hint.TLabel", text="Blank row: type a name and percent to add a new group."
+                  ).pack(anchor="w")
+        foot = ttk.Frame(edit)
+        foot.pack(anchor="w", fill="x", pady=(6, 0))
+        self.lbl_group_total = ttk.Label(foot, text="", font=self.font_body)
+        self.lbl_group_total.pack(side="left")
+        ttk.Button(foot, text="Update Canvas…", command=self._update_groups_clicked).pack(side="left", padx=(14, 0))
+        self.lbl_new_group = ttk.Label(edit, text="", wraplength=440, justify="left")
+        self.lbl_new_group.pack(anchor="w", pady=(4, 0))
+        ttk.Label(edit, style="Hint.TLabel", wraplength=440, justify="left",
+                  text="You'll see every change and type APPLY first. Groups are never deleted "
+                       "(remove one in Canvas if you need to).").pack(anchor="w", pady=(4, 0))
+        for var in (self.v_new_group_weight,):
+            var.trace_add("write", lambda *_: self._show_group_total())
 
     # ------------------------------------------------------------ Names & look tab
     def _build_look_tab(self) -> None:
@@ -5014,14 +5294,22 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         ttk.Button(actions, text="Use a colleague's look…", command=self._import_look).grid(row=1, column=1,
                                                                                          sticky="ew", pady=(4, 0))
 
+        tidy = ttk.LabelFrame(left, text="Sort loose files (optional)", padding=(10, 6))
+        tidy.pack(fill="x", pady=(10, 0))
+        ttk.Label(tidy, style="Hint.TLabel", wraplength=300, justify="left",
+                  text="Set your words first. Files named like 'Lesson 2.1 Plan' or 'Unit 2 Exam' are sorted "
+                       "into Unit and Lesson folders. You'll see the list before anything moves.").pack(anchor="w")
+        ttk.Button(tidy, text="Organize loose files into folders…", command=self._organize_dialog
+                   ).pack(anchor="w", pady=(6, 0))
+
         # Column 2: emoji and indent for each kind of item.
         items = ttk.LabelFrame(tab, text="Emoji and indent", padding=(10, 6))
         items.grid(row=0, column=1, sticky="nsw", padx=(0, 10))
         ttk.Checkbutton(items, text="Start titles with an emoji", variable=self.v_use_emojis,
-                        command=self._toggle_emoji_boxes).grid(row=0, column=0, columnspan=3, sticky="w")
-        self.chk_fix_emojis = ttk.Checkbutton(items, text="Update emojis on items already in Canvas",
+                        command=self._toggle_emoji_boxes).grid(row=0, column=0, sticky="w")
+        self.chk_fix_emojis = ttk.Checkbutton(items, text="Update emojis already in Canvas",
                                               variable=self.v_fix_emojis)
-        self.chk_fix_emojis.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self.chk_fix_emojis.grid(row=0, column=1, columnspan=2, sticky="w", padx=(16, 0))   # Same line as above.
         ttk.Label(items, text="Emoji", style="Hint.TLabel").grid(row=2, column=1, sticky="w", padx=8, pady=(6, 0))
         ttk.Label(items, text="Indent", style="Hint.TLabel").grid(row=2, column=2, sticky="w", pady=(6, 0))
         # (row key, emoji key or None, indent key)
@@ -5035,6 +5323,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             ("activity", "activity", "assessment"),
             ("exam_header", "exam_header", "assessment_header"),
             ("exam", "exam", "assessment"),
+            ("semester_header", "semester_header", "assessment_header"),
+            ("semester", "semester", "assessment"),
             ("assessment_key", None, "assessment_key"),
             ("plan", "plan", "plan"),
         ]
@@ -5050,7 +5340,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                 box = ttk.Combobox(cell, textvariable=self.v_emojis[emoji_key], values=EMOJI_CHOICES,
                                    width=5 if sv_ttk else 7)
                 box.pack(side="left")
-                more = ttk.Button(cell, text="…", width=2, style="Toolbutton" if sv_ttk else "TButton",
+                more = ttk.Button(cell, text="More", width=5, style="Toolbutton" if sv_ttk else "TButton",
                                   command=lambda k=emoji_key, r=row_key: self._pick_emoji(k, r))
                 more.pack(side="left", padx=(2, 0))
                 self.emoji_boxes.append(box)
@@ -5059,13 +5349,12 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                 ttk.Label(items, text="none", style="Hint.TLabel").grid(row=row, column=1, sticky="w", padx=12)
             ttk.Spinbox(items, from_=0, to=5, width=2 if sv_ttk else 3, textvariable=self.v_indents[indent_key],
                         state="readonly").grid(row=row, column=2, sticky="w", pady=2)
-        ttk.Label(items, style="Hint.TLabel", wraplength=300, justify="left",
-                  text="Choose from the list, or click … to pick from many more emojis or paste one you "
-                       "copied. Choose (none) for no emoji. Indent 0 is flush left; "
-                       "Canvas allows up to 5. Activity and exam rows share one indent so they line up. Answer keys "
-                       "never get an emoji.\n\nLeave \"Update emojis\" off to keep the emojis already in Canvas and "
-                       "use yours only on new items.").grid(
-            row=len(self.item_rows) + 3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        emoji_hint = ttk.Label(items, style="Hint.TLabel", wraplength=200, justify="left",
+                  text="More: pick or paste any emoji. Indent 0 = flush left (max 5). "
+                       "\"Update emojis\" off keeps the emojis already in Canvas.")
+        emoji_hint.grid(row=len(self.item_rows) + 3, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        # Use the column's full width, without ever making the column wider.
+        emoji_hint.bind("<Configure>", lambda e: emoji_hint.config(wraplength=max(120, e.width - 4)))
         self._toggle_emoji_boxes()
 
         # Column 3: live sample of the finished module.
@@ -5087,9 +5376,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         self.txt_sample.tag_configure("hidden", font=self.font_small)
         self._paint_text(self.txt_sample)
         sample_hint = ttk.Label(sample, style="Hint.TLabel", wraplength=250, justify="left",
-                                text="Bold lines are headings. (hidden) means students never see it. Items already "
-                                     "in Canvas are renamed to match the next time you upload them; the preview "
-                                     "lists each rename first.")
+                                text="Bold = headings. (hidden) = students never see it.")
         sample_hint.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         # Re-wrap the hint to whatever width the column ends up with.
         sample_hint.bind("<Configure>", lambda e: sample_hint.config(wraplength=max(120, e.width - 4)))
@@ -5399,10 +5686,10 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             "lesson": f"{L} headings, lesson plans, HTML pages, presentations, {plural(C).lower()}, and their answer keys.",
             "checkpoints": f"Only the {plural(C).lower()} (quiz ZIP files) in each {L.lower()} folder.",
             "activities": f"The {U.lower()} {A.lower()} quiz, its heading, and its answer key.",
-            "exams": f"The {U.lower()} {E.lower()} quiz, its heading, and its answer key.",
-            "everything": "Every kind of file below.",
+            "exams": f"{U} {plural(E).lower()} and midterm/final exams: quiz, heading, and answer key.",
+            "everything": "Every kind of file in the folders, including answer keys.",
             "spreadsheet": "Dates, points, publishing, and completion rules from your settings spreadsheet.",
-            "both": "Every kind of file below, then the settings spreadsheet.",
+            "both": "Every kind of file in the folders, then the settings spreadsheet.",
             "custom": "Tick exactly what you want below.",
         }
         self.lbl_task_hint.config(text=self.task_hints.get(self.v_task.get(), ""))
@@ -5424,14 +5711,15 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         rows = {
             "lesson_header": f"{L} heading", "page": "HTML lesson page", "slides": f"Presentation ({S})", "checkpoint": C,
             "checkpoint_key": f"{C} answer key", "activity_header": f"{A} heading", "activity": A,
-            "exam_header": f"{E} heading", "exam": E, "assessment_key": f"{A} / {E} answer keys",
+            "exam_header": f"{E} heading", "exam": E, "assessment_key": "Activity / exam answer keys",
+            "semester_header": "Midterm/final heading", "semester": "Midterm/final exam",
             "plan": "Lesson plan file",
         }
         for key, label in self.item_labels.items():
             label.config(text=rows[key])
         self.lbl_word_hint.config(
             text=f"Folders look like '{U} 6' and '{L} 32 Topic'; quiz ZIPs have '{C}', '{A}', or '{E}' in the "
-                 f"name. Unit modules start with '{U} 6'.")
+                 f"name. Unit modules start with '{U} 6'. Midterm/final folders sit next to the {U} folders.")
         self._on_scope_change()
         self._refresh_folder_status()
         self._refresh_group_widgets()
@@ -5439,10 +5727,63 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
     def _update_course_label(self) -> None:
         cid = course_id_from_text(self.v_course.get())
         if cid.isdigit():
-            text = f"Course {cid}" + (f": {self.course_name}" if self.course_name else "")
+            name = self.course_name.strip()
+            text = f"{name}   •   Course ID: {cid}" if name else f"Course ID: {cid}"
         else:
-            text = "No course chosen yet. Start on the Course setup tab."
+            text = "Course not selected"
         self.lbl_course.config(text=text)
+
+    def _fetch_course_name(self) -> None:
+        """Quietly retrieve the saved course name from Canvas for the header."""
+        url = clean_canvas_url(self.v_url.get())
+        token = self.v_token.get().strip()
+        cid = course_id_from_text(self.v_course.get())
+        if not (url and token and cid.isdigit()):
+            return
+
+        def work() -> None:
+            name = ""
+            try:
+                set_connection(url, token)
+                course = api_request("GET", f"/courses/{cid}", allow_404=True)
+                if course and str(course.get("id", "")) == cid:
+                    name = str(course.get("name", "")).strip()
+            except CanvasError:
+                pass  # Keep the course ID visible; connection errors remain available in setup.
+            if name:
+                self.events.put(("call", lambda: self._set_course_name(cid, name)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _set_course_name(self, cid: str, name: str) -> None:
+        # Ignore a delayed response if the user has switched to another course.
+        if course_id_from_text(self.v_course.get()) != cid:
+            return
+        self.course_name = name
+        self._update_course_label()
+
+    def _paint_chrome(self) -> None:
+        """Navy frame and header, green/red badge and run button: the colors the theme can't keep."""
+        navy = "#17365d"
+        try:
+            self.configure(bg=navy)
+            self.window_border.configure(bg=navy)
+            for widget in self.header_widgets:
+                widget.configure(bg=HEADER_BG)
+                if isinstance(widget, tk.Label):
+                    widget.configure(fg="white")
+            badge = str(self.badge.cget("text"))
+            live = badge.startswith(("Live", "Applying")) or (not self.running and self.v_mode.get() == "live")
+            self.badge.configure(bg=LIVE_RED if live else PREVIEW_GREEN, fg="white")
+            self._paint_run_button()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _paint_run_button(self) -> None:
+        if self.v_mode.get() == "live":
+            self.btn_run.set_colors(LIVE_RED, "#922b22")
+        else:
+            self.btn_run.set_colors(PREVIEW_GREEN, "#24654a")
 
     def _on_mode_change(self) -> None:
         if self.running:
@@ -5450,6 +5791,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         live = self.v_mode.get() == "live"
         self.badge.config(text="Live mode" if live else "Preview mode", bg=LIVE_RED if live else PREVIEW_GREEN)
         self.btn_run.config(text="Apply changes…" if live else "Run preview")
+        self._paint_run_button()
 
     def _on_task_change(self) -> None:
         if not self.type_checks:
@@ -5462,6 +5804,10 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                 var.set(key in types)
         for check in self.type_checks.values():
             check.config(state="normal" if custom else "disabled")
+        if custom:   # The file checkboxes are only shown when you pick them yourself.
+            self.frm_types.grid()
+        else:
+            self.frm_types.grid_remove()
         self.chk_custom_sheet.config(state="normal" if custom else "disabled")
         if not custom:
             self.v_custom_sheet.set(TASK_PRESETS[task][1])
@@ -5493,7 +5839,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             return
         apply_look(self.collect_settings())
         folder = Path(self.v_folder.get().strip()) if self.v_folder.get().strip() else None
-        units = list_units(folder) if folder and folder.is_dir() else []
+        units = list_units(folder) + list_semester_folders(folder) if folder and folder.is_dir() else []
         self.cmb_unit.config(values=units)
         if units and self.v_unit.get() not in units:
             self.v_unit.set(units[0])
@@ -5534,8 +5880,11 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                                    style="Bad.TLabel")
             return
         folders = sum(len(list_unit_folders(folder, u)) for u in units)
+        semester = len(list_semester_folders(folder))
         self.lbl_folder.config(text=f"Found {len(units)} {unit_word.lower()} folder(s) holding {folders} lesson, "
-                                    f"activity, and exam folder(s).", style="Good.TLabel")
+                                    f"activity, and exam folder(s)"
+                                    + (f", plus {semester} midterm/final folder(s)." if semester else "."),
+                               style="Good.TLabel")
 
     # ------------------------------------------------------------ live sample
     def _schedule_sample(self) -> None:
@@ -5564,6 +5913,11 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
             ("heading", ind("assessment_header"), assessment_header_title(unit, "exam"), "heading"),
             ("item", ind("assessment"), assessment_quiz_title(f"{unit} {word('exam')}", "exam"), "quiz"),
             ("key", ind("assessment_key"), assessment_key_title(unit, "exam"), "file"),
+            ("module", 0, f"{word('midterm')} {word('exam')}", ""),
+            ("heading", ind("assessment_header"), with_emoji("semester_header", f"{word('midterm')} {word('exam')}"),
+             "heading"),
+            ("item", ind("assessment"), assessment_quiz_title(f"{word('midterm')} {word('exam')}", "semester"), "quiz"),
+            ("key", ind("assessment_key"), f"{word('midterm')} {word('exam')} - Answer Key", "file"),
             ("module", 0, PLAN_MODULE_NAME, ""),
             ("item", ind("plan"), plan_title(number), "file"),
         ]
@@ -5939,7 +6293,58 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         if self.v_new_group_for.get() not in self.new_group_kinds:
             first_unset = next((k for k in QUIZ_KINDS if not isinstance(choices.get(k), dict)), None)
             self.v_new_group_for.set(next(label for label, k in self.new_group_kinds.items() if k == first_unset))
+        self._build_group_rows()
         self._show_group_summary()
+
+    def _build_group_rows(self) -> None:
+        """One editable row per Canvas group. Rebuilt only when Canvas's groups change, so typing isn't lost."""
+        groups = self.canvas_groups if self._groups_ready() else []
+        key = tuple((str(g.get("id")), _cell_text(g.get("name")), float(g.get("group_weight") or 0)) for g in groups)
+        if key == self._group_rows_key:
+            self._show_group_total()
+            return
+        self._group_rows_key = key
+        for child in self.frm_group_rows.winfo_children():
+            child.destroy()
+        self.group_rows = []
+        if not groups:
+            ttk.Label(self.frm_group_rows, style="Hint.TLabel",
+                      text="Click Load groups from Canvas to see and edit them here.").pack(anchor="w", pady=2)
+        for group in groups:
+            v_name = tk.StringVar(value=_cell_text(group.get("name")))
+            v_weight = tk.StringVar(value=f"{float(group.get('group_weight') or 0):g}")
+            row = ttk.Frame(self.frm_group_rows)
+            row.pack(anchor="w", pady=1)
+            ttk.Entry(row, textvariable=v_name, width=26).pack(side="left")
+            ttk.Entry(row, textvariable=v_weight, width=6).pack(side="left", padx=(6, 2))
+            ttk.Label(row, text="%").pack(side="left")
+            v_weight.trace_add("write", lambda *_: self._show_group_total())
+            self.group_rows.append((group, v_name, v_weight))
+        self._show_group_total()
+
+    def _show_group_total(self) -> None:
+        if not hasattr(self, "lbl_group_total"):
+            return
+        if not self.group_rows:
+            self.lbl_group_total.config(text="")
+            return
+        total = 0.0
+        for _group, _name, v_weight in self.group_rows:
+            try:
+                total += float(v_weight.get().strip().rstrip("%") or 0)
+            except ValueError:
+                pass
+        try:
+            total += float(self.v_new_group_weight.get().strip().rstrip("%") or 0)
+        except ValueError:
+            pass
+        if not self.groups_weighted:
+            self.lbl_group_total.config(text=f"Total: {percent_text(total)} (weighting is off in Canvas)",
+                                        style="Hint.TLabel")
+        elif abs(total - 100) > 0.01:
+            self.lbl_group_total.config(text=f"Total: {percent_text(total)}  ⚠ not 100%", style="Warn.TLabel")
+        else:
+            self.lbl_group_total.config(text="Total: 100%  ✓", style="Good.TLabel")
 
     def _show_group_summary(self) -> None:
         if not hasattr(self, "lbl_groups"):
@@ -5959,7 +6364,7 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         else:
             text += "Weighted grading is off, so percentages don't change grades."
         if unset:
-            text += (f"  Not chosen yet: {', '.join(unset)}. Pick a group above, or add a new one below "
+            text += (f"  Not chosen yet: {', '.join(unset)}. Pick a group above, or add one in the table "
                      "(until then they stay where Canvas puts them).")
         self.lbl_groups.config(text=text, style="Warn.TLabel" if unset else "TLabel")
 
@@ -6057,98 +6462,143 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
         if kind and not self.v_new_group_name.get().strip():
             self.v_new_group_name.set(self._kind_plural(kind))
 
-    def _add_group_clicked(self) -> None:
-        """Add one gradebook group from the boxes on the Course setup tab (preview, then APPLY)."""
+    def _update_groups_clicked(self) -> None:
+        """Send every edit in the groups table to Canvas: renames, new percentages, and one new group.
+
+        Shows a preview of all changes and asks for APPLY first. Never deletes a group.
+        """
         if self.running:
             return
-        if not self._groups_ready():   # The current groups are needed to avoid duplicates and add up percentages.
+        if not self._groups_ready():   # Current groups are needed to compare and to avoid duplicates.
             self.lbl_new_group.config(text="Reading your course's groups first…", style="TLabel")
-            self._load_groups(then=self._add_group_clicked)
+            self._load_groups(then=self._update_groups_clicked)
             return
-        name = " ".join(self.v_new_group_name.get().split())
-        weight_text = self.v_new_group_weight.get().strip().rstrip("%").strip()
+
+        def weight_of(text: str) -> float | None:
+            try:
+                value = float(text.strip().rstrip("%").strip())
+            except ValueError:
+                return None
+            return value if 0 <= value <= 100 and not math.isnan(value) else None
+
+        edits: list[tuple[dict[str, Any], dict[str, Any], str]] = []   # (group, changes, preview line)
+        final_names: dict[str, str] = {}
+        problems: list[str] = []
+        for group, v_name, v_weight in self.group_rows:
+            old_name = _cell_text(group.get("name"))
+            old_weight = float(group.get("group_weight") or 0)
+            name = " ".join(v_name.get().split())
+            weight = weight_of(v_weight.get())
+            if not name:
+                problems.append(f"\"{old_name}\" needs a name. (Groups can't be deleted here.)")
+                continue
+            if len(name) > 255:
+                problems.append(f"The new name for \"{old_name}\" is too long for Canvas.")
+                continue
+            if weight is None:
+                problems.append(f"\"{old_name}\": type a percentage from 0 to 100.")
+                continue
+            final_names[str(group.get("id"))] = name
+            changes: dict[str, Any] = {}
+            parts = []
+            if name != old_name:
+                changes["name"] = name
+                parts.append(f"rename to \"{name}\"")
+            if abs(weight - old_weight) > 0.001:
+                changes["group_weight"] = weight
+                parts.append(f"{percent_text(old_weight)} → {percent_text(weight)}")
+            if changes:
+                edits.append((group, changes, f"   {old_name}: " + ", ".join(parts)))
+
+        new_name = " ".join(self.v_new_group_name.get().split())
+        new_weight_text = self.v_new_group_weight.get().strip()
+        new_weight = weight_of(new_weight_text) if new_weight_text else 0.0
         kind = self.new_group_kinds.get(self.v_new_group_for.get())
-        problem = ""
-        try:
-            weight = float(weight_text)
-        except ValueError:
-            weight = -1.0
-        if not name:
-            problem = "Type a name for the new group."
-        elif len(name) > 255:
-            problem = "That name is too long for Canvas."
-        elif not 0 <= weight <= 100 or math.isnan(weight):
-            problem = "Type a percentage from 0 to 100, like 20."
-        if problem:
-            self.lbl_new_group.config(text=problem, style="Bad.TLabel")
+        adding = bool(new_name)
+        if adding and len(new_name) > 255:
+            problems.append("The new group's name is too long for Canvas.")
+        if adding and new_weight is None:
+            problems.append("New group: type a percentage from 0 to 100, like 20.")
+        if not adding and new_weight_text:
+            problems.append("The new group needs a name (or clear its percentage).")
+        all_names = list(final_names.values()) + ([new_name] if adding else [])
+        twins = {norm(n) for n in all_names if sum(1 for m in all_names if norm(m) == norm(n)) > 1}
+        if twins:
+            problems.append("Two groups would have the same name. Each group needs its own name.")
+        if problems:
+            self.lbl_new_group.config(text="  ".join(problems), style="Bad.TLabel")
             return
-        existing = next((g for g in self.canvas_groups if norm(_cell_text(g.get("name"))) == norm(name)), None)
-        if existing is not None:   # Never make a second group with the same name.
-            if kind:
-                self._set_group_choice(kind, {"id": str(existing["id"]), "name": _cell_text(existing.get("name"))})
-                self._save_group_choices()
-                self._refresh_group_widgets()
-            self.lbl_new_group.config(
-                text=f"\"{existing.get('name')}\" is already in Canvas, so nothing was added"
-                     + (f"; new {self._kind_plural(kind).lower()} will go there." if kind else ".")
-                     + " Its percentage wasn't changed.", style="Warn.TLabel")
+        if not edits and not adding:
+            self.lbl_new_group.config(text="Nothing to update: the table matches Canvas.", style="TLabel")
             return
+
         cid = course_id_from_text(self.v_course.get())
-        lines = [f"This gradebook group will be added to course {cid}"
-                 + (f" ({self.course_name})" if self.course_name else "") + ":", "",
-                 f"   {name}, {percent_text(weight)}"
-                 + (f"   (for new {self._kind_plural(kind).lower()})" if kind else ""),
-                 "", "Nothing already in Canvas is changed or deleted."]
+        lines = [f"These changes will be made in course {cid}"
+                 + (f" ({self.course_name})" if self.course_name else "") + ":", ""]
+        lines += [line for _g, _c, line in edits]
+        if adding:
+            lines.append(f"   Add: {new_name}, {percent_text(new_weight)}"
+                         + (f"   (for new {self._kind_plural(kind).lower()})" if kind else ""))
+        lines += ["", "No group is deleted, and quizzes stay in their groups."]
+        total = sum(float(c.get("group_weight", g.get("group_weight") or 0))
+                    for g, c, _l in edits) + sum(float(g.get("group_weight") or 0) for g in self.canvas_groups
+                                                 if g not in [e[0] for e in edits]) + (new_weight or 0)
         if self.groups_weighted:
-            total = sum(float(g.get("group_weight") or 0) for g in self.canvas_groups) + weight
             if abs(total - 100) > 0.01:
-                lines += ["", f"Note: all your groups would add up to {percent_text(total)}. Canvas allows this, "
-                              "but you'll probably want to adjust the percentages in Canvas so they add up to 100%."]
-            if not weight:
-                lines += ["", "WARNING: a group set to 0% won't count toward grades."]
+                lines += ["", f"Note: your groups would add up to {percent_text(total)}, not 100%."]
+            else:
+                lines += ["", "Your groups would add up to 100%."]
         else:
-            lines += ["", "This course doesn't use weighted grading, so the percentage won't change grades "
+            lines += ["", "This course doesn't use weighted grading, so percentages won't change grades "
                           "unless weighting is turned on in Canvas. The program never changes that setting."]
-        if not messagebox.askokcancel("Preview: new gradebook group", "\n".join(lines), parent=self):
+        if not messagebox.askokcancel("Preview: gradebook group changes", "\n".join(lines), parent=self):
             return
-        typed = simpledialog.askstring("Confirm", "Type APPLY (in capitals) to add this group to your Canvas course:",
+        typed = simpledialog.askstring("Confirm", "Type APPLY (in capitals) to make these changes in Canvas:",
                                        parent=self)
         if (typed or "").strip() != "APPLY":
             self.lbl_new_group.config(text="Cancelled. Nothing was changed.", style="TLabel")
             return
         apply_settings(self.collect_settings())   # So the record of this lands in this course's log.
         set_connection(self.v_url.get(), self.v_token.get())
-        self.lbl_new_group.config(text=f"Adding \"{name}\" in Canvas…", style="TLabel")
+        self.lbl_new_group.config(text="Updating Canvas…", style="TLabel")
 
         def work() -> None:
+            done, created, problem = 0, None, ""
             try:
-                group = create_assignment_group(cid, name, weight)
-                self.events.put(("call", lambda: self._group_created(cid, kind, group, "")))
+                for group, changes, _line in edits:
+                    update_assignment_group(cid, group["id"], changes)
+                    done += 1
+                if adding:
+                    created = create_assignment_group(cid, new_name, new_weight or 0.0)
             except CanvasError as exc:
-                problem_text = friendly_error(exc)
-                log(f"ERROR: {problem_text}")
-                self.events.put(("call", lambda: self._group_created(cid, kind, None, problem_text)))
+                problem = friendly_error(exc)
+                log(f"ERROR: {problem}")
+            self.events.put(("call", lambda: self._groups_updated(cid, kind, done, len(edits), created, problem)))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _group_created(self, cid: str, kind: str | None, group: dict[str, Any] | None, problem: str) -> None:
-        if group is None:
-            self.lbl_new_group.config(text=f"The group wasn't added: {problem}", style="Bad.TLabel")
-            return
-        if cid == course_id_from_text(self.v_course.get()):
-            self.canvas_groups.append(group)
-            if kind:
-                self._set_group_choice(kind, {"id": str(group["id"]), "name": _cell_text(group.get("name"))})
-                self._save_group_choices()
-        self.v_new_group_name.set("")
-        self.v_new_group_weight.set("")
-        self.v_new_group_for.set("")   # Moves on to the next kind still without a group.
-        self._refresh_group_widgets()
-        self.lbl_new_group.config(
-            text=f"Added \"{group.get('name')}\" ({percent_text(group.get('group_weight'))}) to Canvas"
-                 + (f" and chose it for new {self._kind_plural(kind).lower()}." if kind else ".")
-                 + " To move quizzes uploaded before today, click Sort existing quizzes.", style="Good.TLabel")
-        self._load_groups(quiet=True)   # Show Canvas's own view of the new group.
+    def _groups_updated(self, cid: str, kind: str | None, done: int, wanted: int,
+                        created: dict[str, Any] | None, problem: str) -> None:
+        if created is not None and kind and cid == course_id_from_text(self.v_course.get()):
+            self._set_group_choice(kind, {"id": str(created["id"]), "name": _cell_text(created.get("name"))})
+            self._save_group_choices()
+        if created is not None:
+            self.v_new_group_name.set("")
+            self.v_new_group_weight.set("")
+            self.v_new_group_for.set("")   # Moves on to the next kind still without a group.
+        parts = []
+        if done:
+            parts.append(f"updated {done} group(s)")
+        if created is not None:
+            parts.append(f"added \"{created.get('name')}\""
+                         + (f" for new {self._kind_plural(kind).lower()}" if kind else ""))
+        if problem:
+            text = (("Partly done: " + ", ".join(parts) + ". ") if parts else "") + f"Stopped: {problem}"
+            self.lbl_new_group.config(text=text, style="Bad.TLabel")
+        else:
+            self.lbl_new_group.config(text="Done: " + ", ".join(parts) + ".", style="Good.TLabel")
+        self._group_rows_key = None   # Show Canvas's own values once they're read back.
+        self._load_groups(quiet=True)
 
     def _start_sort(self, live: bool = False) -> None:
         """Move already-uploaded quizzes out of "Imported Assignments". Always previewed first."""
@@ -6221,7 +6671,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                 problems.append("Choose your course folder on the Course setup tab.")
             elif options["scope"] in ("lesson", "unit") and not options["unit"]:
                 problems.append(f"Choose a {word('unit').lower()} under \"Where should it look?\".")
-            elif options["scope"] == "lesson" and not options["lesson"]:
+            elif options["scope"] == "lesson" and not options["lesson"] \
+                    and options["unit"] not in list_semester_folders(Path(self.v_folder.get().strip())):
                 problems.append("Choose a folder under \"Where should it look?\".")
         if options["spreadsheet"]:
             if pd is None:
@@ -6481,6 +6932,8 @@ class App(tk.Tk if tk else object):  # type: ignore[misc]
                 self._browse_folder()
         if pd is None:
             self._offer_install()
+        if self.v_url.get() and self.v_token.get() and self.v_course.get():
+            self.after(350, self._fetch_course_name)  # Fill the header automatically from Canvas.
         if self.current_folder and self.v_url.get() and self.v_token.get() and self.v_course.get():
             self.after(600, lambda: self._load_groups(quiet=True))   # Read-only; just fills the Course setup tab.
         if GITHUB_REPO and not is_developer_copy():

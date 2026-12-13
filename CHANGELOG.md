@@ -2,6 +2,23 @@
 
 Newest version first. When you update, the program shows you the notes for the new version.
 
+## 1.6.2 — 2026-12-13
+
+### New
+- **Midterm and final exams.** Put them in their own folder next to your Unit folders (for example "Midterm Exam" or "Final Exam"). Each one gets its own module, a 🎓 heading, a hidden answer key, and its own gradebook group. The folder words and emojis can be changed on the Names & Look tab.
+- **Edit your gradebook groups.** Fix a group's name or percentage right in the table on the Course Setup tab, or add a new group in the blank row. A running total shows when your groups add up to 100%. You see every change and type APPLY first. Groups are never deleted.
+- **New-course checklist** across the top of the window: Connect › Course & folder › Names & look › Gradebook groups › Upload › Spreadsheet. Steps tick themselves as you finish them, and clicking a step takes you there.
+
+### Easier to use
+- The navy header and the green "Preview" / red "Live" badge show again. The Run button turns green for a preview and red when you're about to apply changes.
+- Course Setup has numbered sections and much shorter instructions.
+- Things are where you need them, in order: **Organize loose files** is on the Names & Look tab (it uses your words), and the **settings spreadsheet** is on the Run tab (it's done after your first upload).
+- Gradebook groups use two columns instead of one long list.
+- The Run tab only shows the file checkboxes when you choose "Let me choose," and the progress bar only appears while something is running.
+
+### Unchanged
+- Your settings, access token, and course files carry over. All safety rules stay on: preview first, type APPLY for live changes, nothing in Canvas is ever deleted, answer keys stay hidden, and unclear matches are skipped instead of guessed.
+
 ## 1.4.0 — 2026-11-18
 
 ### Fixed
